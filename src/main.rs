@@ -42,6 +42,7 @@ struct Cfg {
     m_pitch: f32,
     offset_ms: f32,
     smooth: f32,
+    hud_fix: bool,
     max_turn_deg: f32,
     inpaint: bool,
     crosshair: bool,
@@ -79,10 +80,11 @@ impl Cfg {
             m_yaw: num("m_yaw", 0.022),
             m_pitch: num("m_pitch", 0.022),
             offset_ms: num("input_offset_ms", 2.0).clamp(-20.0, 20.0),
-            smooth: num("smooth_percent", 35.0).clamp(0.0, 90.0),
+            smooth: num("mouse_smooth_percent", 0.0).clamp(0.0, 90.0),
+            hud_fix: get("hud").is_none_or(|v| v != "warp"),
             max_turn_deg: num("max_turn_deg", 6.0).clamp(0.5, 20.0),
             inpaint: get("edge").is_none_or(|v| v != "stretch"),
-            crosshair: get("crosshair").is_none_or(|v| v != "off"),
+            crosshair: get("draw_crosshair").is_some_and(|v| v == "on"), // not "crosshair": 0.1/0.2 saved that as on
             sharp: get("filter").is_none_or(|v| v != "bilinear"),
             present_interval: num("present_interval", 0.0).clamp(0.0, 1.0) as u32,
             predict_ms: num("predict_ms", 0.0).clamp(0.0, 16.0),
@@ -113,14 +115,16 @@ impl Cfg {
             "width={}\nheight={}\nsensitivity={}\nm_yaw={}\nm_pitch={}\n\
              # mouse time already in the captured frame (PageUp/PageDown in game). Higher = bigger warp.\n\
              input_offset_ms={}\n\
-             # share of the last warp kept, calms shake from uneven mouse reports (Jaxe default 35)\n\
-             smooth_percent={}\n\
+             # smooths the mouse position the warp follows (0 = raw, sharpest; 20-40 if turns shake)\n\
+             mouse_smooth_percent={}\n\
+             # fix: HUD, crosshair and gun learned as screen-fixed and kept still. warp: everything turns\n\
+             hud={}\n\
              # largest warp shown; bigger flicks are only partly warped\n\
              max_turn_deg={}\n\
              # inpaint or stretch: how the strip a turn uncovers at the screen edge is filled\n\
              edge={}\n\
-             # on: draw a fixed crosshair (hide CS2's own with cl_crosshairalpha 0). off: keep CS2's\n\
-             crosshair={}\n\
+             # on: also draw a fixed green crosshair (hud=fix already keeps CS2's own still). off: CS2's only\n\
+             draw_crosshair={}\n\
              # sharp (Catmull-Rom, default) or bilinear (softer): how the captured frame is looked up when warped\n\
              filter={}\n\
              # 0: show each frame at the next desktop composition (lower latency). 1: wait for vblank (older behaviour)\n\
@@ -134,6 +138,7 @@ impl Cfg {
             self.m_pitch,
             self.offset_ms,
             self.smooth,
+            if self.hud_fix { "fix" } else { "warp" },
             self.max_turn_deg,
             if self.inpaint { "inpaint" } else { "stretch" },
             if self.crosshair { "on" } else { "off" },
@@ -189,7 +194,36 @@ fn lookup(r: [[f32; 3]; 3], tx: f32, ty: f32, uv: [f32; 2]) -> [f32; 2] {
 const SHADER: &str = r#"
 cbuffer C : register(b0) { float4 r0, r1, r2, p, s; };
 Texture2D<float4> pic : register(t0);
+Texture2D<float> mask : register(t1);   // HUD mask: 1 = pixel stays put on screen (HUD, crosshair, gun)
+Texture2D<float4> prev : register(t2);  // previous captured frame (mask pass only)
 SamplerState lin : register(s0);
+// Screen uv -> uv in the frame drawn with the camera rotated by r (see rotation() in main.rs).
+float2 warp(float2 uv) {
+    float3 d = float3((uv.x * 2 - 1) * p.x, (1 - uv.y * 2) * p.y, 1);
+    float3 o = float3(dot(r0.xyz, d), dot(r1.xyz, d), dot(r2.xyz, d));
+    return float2((o.x / o.z / p.x + 1) * 0.5, (1 - o.y / o.z / p.y) * 0.5);
+}
+// Mask pass, once per new captured frame; r = camera turn from the previous frame to this one.
+// A pixel that stayed the same on screen while the scene under it moved is HUD; one that changed is scene.
+// Both unchanged (flat wall, sky, no turn): no evidence, mask kept - and there warping or not looks the same.
+float mask_ps(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
+    float3 cur = pic.SampleLevel(lin, uv, 0).rgb;
+    float3 a = abs(cur - prev.SampleLevel(lin, uv, 0).rgb);
+    float3 b = abs(cur - prev.SampleLevel(lin, warp(uv), 0).rgb);
+    float still = max(a.r, max(a.g, a.b)), moved = max(b.r, max(b.g, b.b));
+    float m = mask.SampleLevel(lin, uv, 0);
+    if (still > 0.10) m = lerp(m, 0, 0.15);
+    else if (still < 0.03 && moved > 0.10) m = lerp(m, 1, 0.25);
+    return m;
+}
+// Mask as shown: grown by a texel so antialiased HUD edges stay put too, soft 0.3..0.7 ramp.
+float hud(float2 uv) {
+    float2 t; mask.GetDimensions(t.x, t.y); t = 1 / t;
+    float m = mask.SampleLevel(lin, uv, 0);
+    m = max(m, max(mask.SampleLevel(lin, uv + float2(t.x, 0), 0), mask.SampleLevel(lin, uv - float2(t.x, 0), 0)));
+    m = max(m, max(mask.SampleLevel(lin, uv + float2(0, t.y), 0), mask.SampleLevel(lin, uv - float2(0, t.y), 0)));
+    return saturate((m - 0.3) * 2.5);
+}
 struct V { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
 V vs(uint id : SV_VertexID) {
     V o; o.uv = float2((id << 1) & 2, id & 2);
@@ -221,12 +255,14 @@ float4 inpaint(float2 uv, float r) {
     return a / 8;
 }
 float4 ps(V i) : SV_Target {
-    float3 d = float3((i.uv.x * 2 - 1) * p.x, (1 - i.uv.y * 2) * p.y, 1);
-    float3 o = float3(dot(r0.xyz, d), dot(r1.xyz, d), dot(r2.xyz, d));
-    float2 suv = float2((o.x / o.z / p.x + 1) * 0.5, (1 - o.y / o.z / p.y) * 0.5);
+    float2 suv = warp(i.uv);
     float2 out_by = max(max(-suv, suv - 1), 0);
     float od = max(out_by.x, out_by.y);
     float4 c = (p.z > 0.5 && od > 0) ? inpaint(saturate(suv), od * 0.8 + 0.003) : (p.w > 0.5 ? sharp(suv) : pic.SampleLevel(lin, suv, 0));
+    if (s.w > 0.5) {
+        float h = hud(i.uv);
+        if (h > 0) c = lerp(c, pic.SampleLevel(lin, i.uv, 0), h); // HUD where it was drawn, unwarped
+    }
     if (s.z > 0.5) {
         float2 q = abs(i.pos.xy - s.xy * 0.5);
         float u = s.y / 1080, len = 7 * u, gap = 3 * u, th = max(1, round(2 * u)) * 0.5;
@@ -397,6 +433,60 @@ fn client_rect(h: HWND) -> (i32, i32, i32, i32) {
     (pt.x, pt.y, rc.right - rc.left, rc.bottom - rc.top)
 }
 
+/// Shader constants: rotation rows, then p and s (see SHADER).
+fn constants(r: [[f32; 3]; 3], p: [f32; 4], s: [f32; 4]) -> [f32; 20] {
+    [
+        r[0][0], r[0][1], r[0][2], 0.0,
+        r[1][0], r[1][1], r[1][2], 0.0,
+        r[2][0], r[2][1], r[2][2], 0.0,
+        p[0], p[1], p[2], p[3],
+        s[0], s[1], s[2], s[3],
+    ]
+}
+
+fn texture(dev: &ID3D11Device, w: u32, h: u32, format: DXGI_FORMAT, rt: bool) -> Result<(ID3D11Texture2D, ID3D11ShaderResourceView, Option<ID3D11RenderTargetView>)> {
+    let d = D3D11_TEXTURE2D_DESC {
+        Width: w,
+        Height: h,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: format,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | if rt { D3D11_BIND_RENDER_TARGET.0 } else { 0 }) as u32,
+        ..Default::default()
+    };
+    unsafe {
+        let (mut t, mut v, mut r) = (None, None, None);
+        dev.CreateTexture2D(&d, None, Some(&mut t))?;
+        let t = t.unwrap();
+        dev.CreateShaderResourceView(&t, None, Some(&mut v))?;
+        if rt {
+            dev.CreateRenderTargetView(&t, None, Some(&mut r))?;
+        }
+        Ok((t, v.unwrap(), r))
+    }
+}
+
+/// The last two captured frames and the HUD mask (ping-pong pair), all at capture size.
+struct Frames {
+    size: (u32, u32),
+    pic: [(ID3D11Texture2D, ID3D11ShaderResourceView); 2],
+    cur: usize,
+    frames: u64,
+    mask: [(ID3D11RenderTargetView, ID3D11ShaderResourceView); 2],
+    mask_at: usize,
+}
+
+impl Frames {
+    fn new(dev: &ID3D11Device, d: D3D11_TEXTURE2D_DESC) -> Result<Frames> {
+        let pic = |_| texture(dev, d.Width, d.Height, d.Format, false).map(|t| (t.0, t.1));
+        // Cleared to zero by the caller: nothing known as HUD yet.
+        let mask = |_| texture(dev, d.Width, d.Height, DXGI_FORMAT_R8_UNORM, true).map(|t| (t.2.unwrap(), t.1));
+        Ok(Frames { size: (d.Width, d.Height), pic: [pic(0)?, pic(1)?], cur: 0, frames: 0, mask: [mask(0)?, mask(1)?], mask_at: 0 })
+    }
+}
+
 // ---------- main ----------
 
 fn main() -> Result<()> {
@@ -415,7 +505,9 @@ fn main() -> Result<()> {
         cfg_path().display()
     );
     println!("Run CS2 in Fullscreen Windowed.  Insert: warp on/off   PageUp/PageDown: input offset   --setup: re-enter");
-    if cfg.crosshair {
+    if cfg.crosshair && cfg.hud_fix {
+        println!("draw_crosshair=on draws a green crosshair over CS2's; set draw_crosshair=off to see only CS2's own");
+    } else if cfg.crosshair {
         println!("Drawing a fixed crosshair: hide CS2's own with  cl_crosshairalpha 0");
     }
 
@@ -469,6 +561,8 @@ fn main() -> Result<()> {
     let session = pool.CreateCaptureSession(&item)?;
     let _ = session.SetIsBorderRequired(false);
     let _ = session.SetIsCursorCaptureEnabled(false);
+    // Windows 11: by default capture may deliver fewer frames than the game draws; ask for every one.
+    let _ = session.SetMinUpdateInterval(windows::Foundation::TimeSpan { Duration: 10_000 });
     session.StartCapture()?;
 
     // Click-through, never-focused overlay presented through DirectComposition.
@@ -520,12 +614,14 @@ fn main() -> Result<()> {
     let mut rtv = Some(backbuffer_rtv(&dev, &swap)?);
 
     // Pipeline.
-    let (vs, ps, sampler, cbuf) = unsafe {
+    let (vs, ps, mask_ps, sampler, cbuf) = unsafe {
         let vsb = compile(s!("vs"), s!("vs_5_0"))?;
         let psb = compile(s!("ps"), s!("ps_5_0"))?;
-        let (mut vs, mut ps, mut smp, mut cb) = (None, None, None, None);
+        let msb = compile(s!("mask_ps"), s!("ps_5_0"))?;
+        let (mut vs, mut ps, mut mps, mut smp, mut cb) = (None, None, None, None, None);
         dev.CreateVertexShader(&vsb, None, Some(&mut vs))?;
         dev.CreatePixelShader(&psb, None, Some(&mut ps))?;
+        dev.CreatePixelShader(&msb, None, Some(&mut mps))?;
         dev.CreateSamplerState(
             &D3D11_SAMPLER_DESC {
                 Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
@@ -543,15 +639,22 @@ fn main() -> Result<()> {
             None,
             Some(&mut cb),
         )?;
-        (vs.unwrap(), ps.unwrap(), smp.unwrap(), cb.unwrap())
+        (vs.unwrap(), ps.unwrap(), mps.unwrap(), smp.unwrap(), cb.unwrap())
     };
+    unsafe {
+        ctx.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        ctx.IASetInputLayout(None);
+        ctx.VSSetShader(&vs, None);
+        ctx.PSSetSamplers(0, Some(&[Some(sampler.clone())]));
+        ctx.PSSetConstantBuffers(0, Some(&[Some(cbuf.clone())]));
+    }
 
-    let mut cap: Option<(ID3D11Texture2D, ID3D11ShaderResourceView, u32, u32)> = None;
+    let mut cap: Option<Frames> = None;
     let mut frame_t = 0i64;
+    let mut sm_cum: Option<(f64, f64)> = None;
     let mut shown = false;
     let mut on = true;
     let mut rect = (0, 0, 0, 0);
-    let mut smoothed = (0f32, 0f32);
     let mut keys = [false; 3];
     let (mut n_cap, mut n_pres, mut age_sum, mut turn_max) = (0u32, 0u32, 0i64, 0f32);
     let mut stat_at = Instant::now();
@@ -599,23 +702,46 @@ fn main() -> Result<()> {
             let tex: ID3D11Texture2D = unsafe { f.Surface()?.cast::<IDirect3DDxgiInterfaceAccess>()?.GetInterface()? };
             let mut d = D3D11_TEXTURE2D_DESC::default();
             unsafe { tex.GetDesc(&mut d) };
-            if cap.as_ref().is_none_or(|c| (c.2, c.3) != (d.Width, d.Height)) {
-                d.Usage = D3D11_USAGE_DEFAULT;
-                d.BindFlags = D3D11_BIND_SHADER_RESOURCE.0 as u32;
-                d.CPUAccessFlags = 0;
-                d.MiscFlags = 0;
-                unsafe {
-                    let (mut t, mut v) = (None, None);
-                    dev.CreateTexture2D(&d, None, Some(&mut t))?;
-                    let t = t.unwrap();
-                    dev.CreateShaderResourceView(&t, None, Some(&mut v))?;
-                    cap = Some((t, v.unwrap(), d.Width, d.Height));
+            if cap.as_ref().is_none_or(|c| c.size != (d.Width, d.Height)) {
+                let c = Frames::new(&dev, d)?;
+                for m in &c.mask {
+                    unsafe { ctx.ClearRenderTargetView(&m.0, &[0.0; 4]) };
                 }
+                cap = Some(c);
             }
-            unsafe { ctx.CopyResource(&cap.as_ref().unwrap().0, &tex) };
+            let c = cap.as_mut().unwrap();
+            c.cur ^= 1;
+            c.frames += 1;
+            unsafe { ctx.CopyResource(&c.pic[c.cur].0, &tex) };
+            let prev_t = frame_t;
             frame_t = f.SystemRelativeTime()?.Duration;
             f.Close()?;
             n_cap += 1;
+
+            // Learn which pixels are HUD from how this frame differs from the last one.
+            if cfg.hud_fix && c.frames > 1 {
+                let off = (cfg.offset_ms * 10_000.0) as i64;
+                let (dx, dy) = {
+                    let m = MOUSE.lock().unwrap();
+                    let (a, b) = (m.at(frame_t - off), m.at(prev_t - off));
+                    (a.0 - b.0, a.1 - b.1)
+                };
+                let rm = rotation((dx as f32 * cfg.sens * cfg.m_yaw).to_radians(), (dy as f32 * cfg.sens * cfg.m_pitch).to_radians());
+                let (tx, ty) = fov_tans(cfg.w, cfg.h);
+                let cb = constants(rm, [tx, ty, 0.0, 0.0], [0.0; 4]);
+                let (new, old) = (c.mask_at ^ 1, c.mask_at);
+                unsafe {
+                    ctx.UpdateSubresource(&cbuf, 0, None, cb.as_ptr() as _, 0, 0);
+                    ctx.PSSetShaderResources(0, Some(&[None, None, None]));
+                    ctx.OMSetRenderTargets(Some(&[Some(c.mask[new].0.clone())]), None);
+                    ctx.RSSetViewports(Some(&[D3D11_VIEWPORT { Width: c.size.0 as f32, Height: c.size.1 as f32, MaxDepth: 1.0, ..Default::default() }]));
+                    ctx.PSSetShader(&mask_ps, None);
+                    ctx.PSSetShaderResources(0, Some(&[Some(c.pic[c.cur].1.clone()), Some(c.mask[old].1.clone()), Some(c.pic[c.cur ^ 1].1.clone())]));
+                    ctx.Draw(3, 0);
+                    ctx.PSSetShaderResources(0, Some(&[None, None, None]));
+                }
+                c.mask_at = new;
+            }
         }
 
         // Show the overlay only while warping over a focused CS2; otherwise the game shows directly.
@@ -651,37 +777,31 @@ fn main() -> Result<()> {
             let m = MOUSE.lock().unwrap();
             let (a, b) = (m.at(now), m.at(frame_t - (cfg.offset_ms * 10_000.0) as i64));
             let (px, py) = predicted(&m, now, cfg.predict_ms);
-            (a.0 - b.0 + px, a.1 - b.1 + py)
+            // Smoothing follows the mouse position itself, so a new frame (whose base already holds the
+            // movement) never inherits the last frame's warp - that carry-over was the ghosting in 0.1/0.2.
+            let target = ((a.0 + px) as f64, (a.1 + py) as f64);
+            let k = cfg.smooth as f64 / 100.0;
+            let sm = sm_cum.map_or(target, |s| (s.0 * k + target.0 * (1.0 - k), s.1 * k + target.1 * (1.0 - k)));
+            sm_cum = Some(sm);
+            (sm.0 - b.0 as f64, sm.1 - b.1 as f64)
         };
         let yaw = (dx as f32 * cfg.sens * cfg.m_yaw).to_radians();
         let pitch = (dy as f32 * cfg.sens * cfg.m_pitch).to_radians();
-        let k = cfg.smooth / 100.0;
-        smoothed = (smoothed.0 * k + yaw * (1.0 - k), smoothed.1 * k + pitch * (1.0 - k));
         let m = cfg.max_turn_deg.to_radians();
-        let (yaw, pitch) = (smoothed.0.clamp(-m, m), smoothed.1.clamp(-m, m));
+        let (yaw, pitch) = (yaw.clamp(-m, m), pitch.clamp(-m, m));
         turn_max = turn_max.max(yaw.hypot(pitch).to_degrees());
 
         let rm = rotation(yaw, pitch);
         let (tx, ty) = fov_tans(cfg.w, cfg.h);
         let b = |v: bool| if v { 1.0 } else { 0.0 };
-        let cb: [f32; 20] = [
-            rm[0][0], rm[0][1], rm[0][2], 0.0,
-            rm[1][0], rm[1][1], rm[1][2], 0.0,
-            rm[2][0], rm[2][1], rm[2][2], 0.0,
-            tx, ty, b(cfg.inpaint), b(cfg.sharp),
-            sw as f32, sh as f32, b(cfg.crosshair), 0.0,
-        ];
+        let cb = constants(rm, [tx, ty, b(cfg.inpaint), b(cfg.sharp)], [sw as f32, sh as f32, b(cfg.crosshair), b(cfg.hud_fix)]);
+        let c = cap.as_ref().unwrap();
         unsafe {
             ctx.UpdateSubresource(&cbuf, 0, None, cb.as_ptr() as _, 0, 0);
             ctx.OMSetRenderTargets(Some(&[rtv.clone()]), None);
             ctx.RSSetViewports(Some(&[D3D11_VIEWPORT { Width: sw as f32, Height: sh as f32, MaxDepth: 1.0, ..Default::default() }]));
-            ctx.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            ctx.IASetInputLayout(None);
-            ctx.VSSetShader(&vs, None);
             ctx.PSSetShader(&ps, None);
-            ctx.PSSetShaderResources(0, Some(&[Some(cap.as_ref().unwrap().1.clone())]));
-            ctx.PSSetSamplers(0, Some(&[Some(sampler.clone())]));
-            ctx.PSSetConstantBuffers(0, Some(&[Some(cbuf.clone())]));
+            ctx.PSSetShaderResources(0, Some(&[Some(c.pic[c.cur].1.clone()), Some(c.mask[c.mask_at].1.clone())]));
             ctx.Draw(3, 0);
             swap.Present(cfg.present_interval, DXGI_PRESENT(0)).ok()?;
         }
