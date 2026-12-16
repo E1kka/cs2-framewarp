@@ -36,10 +36,12 @@ $toggles = @(
        Desc = 'Steadier frame pacing for a little more delay.' }
     @{ Key = 'draw_crosshair'; Label = 'Draw crosshair'; On = 'on'; Off = 'off'; Def = 'off'
        Desc = 'Adds a fixed green crosshair on top of CS2''s own.' }
+    @{ Key = 'latency'; Label = 'Latency readout'; On = 'on'; Off = 'off'; Def = 'off'
+       Desc = 'Shows WARP (mouse to screen for turns), GAME (the game frame''s input age) and SAVED. Home toggles it in game.' }
 )
 $presets = [ordered]@{
-    'Ultra responsive' = @{ input_offset_ms = 2.5; predict_ms = 5; mouse_smooth_percent = 0; max_turn_deg = 10; present_interval = '0'
-                            Desc = 'Biggest, earliest warp: prediction on, no smoothing, no vblank wait. Can overshoot on hard stops.' }
+    'Ultra responsive' = @{ input_offset_ms = 2; predict_ms = 3; mouse_smooth_percent = 0; max_turn_deg = 10; present_interval = '0'
+                            Desc = 'Earliest warp: 3 ms prediction, bigger max warp, no smoothing, no vblank wait. Can overshoot slightly on hard stops.' }
     'Balanced'         = @{ input_offset_ms = 2; predict_ms = 0; mouse_smooth_percent = 0; max_turn_deg = 6; present_interval = '0'
                             Desc = 'Raw mouse, no prediction. The default.' }
     'Smooth'           = @{ input_offset_ms = 2; predict_ms = 0; mouse_smooth_percent = 30; max_turn_deg = 4; present_interval = '1'
@@ -283,7 +285,7 @@ $xaml = @"
     <Grid>
       <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
       <TextBlock x:Name="Status" TextWrapping="Wrap" FontSize="12" Foreground="{StaticResource Muted}" VerticalAlignment="Center" Margin="0,0,18,0"
-                 Text="CS2 in Fullscreen Windowed. In game: Insert toggles the warp, PageUp/PageDown nudge the input offset."/>
+                 Text="CS2 in Fullscreen Windowed. In game: Insert toggles the warp, Home the latency readout, PageUp/PageDown nudge the input offset."/>
       <Button x:Name="Play" Grid.Column="1" Style="{StaticResource PlayBtn}" Content="START"/>
     </Grid>
   </Border>

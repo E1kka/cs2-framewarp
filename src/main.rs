@@ -52,6 +52,8 @@ struct Cfg {
     present_interval: u32,
     /// Mouse movement extrapolated this far past now (ms) at the recent speed: covers the time to the screen.
     predict_ms: f32,
+    /// On-screen latency readout (Home toggles in game).
+    latency: bool,
 }
 
 fn cfg_path() -> PathBuf {
@@ -88,6 +90,7 @@ impl Cfg {
             sharp: get("filter").is_none_or(|v| v != "bilinear"),
             present_interval: num("present_interval", 0.0).clamp(0.0, 1.0) as u32,
             predict_ms: num("predict_ms", 0.0).clamp(0.0, 16.0),
+            latency: get("latency").is_some_and(|v| v == "on"),
         };
         if c.w == 0 || c.h == 0 || c.sens <= 0.0 || std::env::args().any(|a| a == "--setup") {
             c.w = 0;
@@ -130,7 +133,9 @@ impl Cfg {
              # 0: show each frame at the next desktop composition (lower latency). 1: wait for vblank (older behaviour)\n\
              present_interval={}\n\
              # extrapolate the mouse this many ms ahead at its recent speed (0 = off; try 4-8, too high overshoots)\n\
-             predict_ms={}\n",
+             predict_ms={}\n\
+             # on: latency readout in the overlay (Home toggles in game)\n\
+             latency={}\n",
             self.w,
             self.h,
             self.sens,
@@ -144,7 +149,8 @@ impl Cfg {
             if self.crosshair { "on" } else { "off" },
             if self.sharp { "sharp" } else { "bilinear" },
             self.present_interval,
-            self.predict_ms
+            self.predict_ms,
+            if self.latency { "on" } else { "off" }
         );
         if let Err(e) = std::fs::write(cfg_path(), text) {
             eprintln!("could not save {}: {e}", cfg_path().display());
@@ -192,7 +198,7 @@ fn lookup(r: [[f32; 3]; 3], tx: f32, ty: f32, uv: [f32; 2]) -> [f32; 2] {
 }
 
 const SHADER: &str = r#"
-cbuffer C : register(b0) { float4 r0, r1, r2, p, s; };
+cbuffer C : register(b0) { float4 r0, r1, r2, p, s, L; uint4 g[12]; }; // L: readout x, y, font pixel size, on; g: 3x16 glyphs
 Texture2D<float4> pic : register(t0);
 Texture2D<float> mask : register(t1);   // HUD mask: 1 = pixel stays put on screen (HUD, crosshair, gun)
 Texture2D<float4> prev : register(t2);  // previous captured frame (mask pass only)
@@ -213,7 +219,7 @@ float mask_ps(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
     float still = max(a.r, max(a.g, a.b)), moved = max(b.r, max(b.g, b.b));
     float m = mask.SampleLevel(lin, uv, 0);
     if (still > 0.10) m = lerp(m, 0, 0.15);
-    else if (still < 0.03 && moved > 0.10) m = lerp(m, 1, 0.25);
+    else if (p.z > 0.5 && still < 0.03 && moved > 0.10) m = lerp(m, 1, 0.25); // p.z: turn big enough to tell (2+ px)
     return m;
 }
 // Mask as shown: grown by a texel so antialiased HUD edges stay put too, soft 0.3..0.7 ramp.
@@ -260,6 +266,23 @@ float4 ps(V i) : SV_Target {
     float od = max(out_by.x, out_by.y);
     float4 c = (p.z > 0.5 && od > 0) ? inpaint(saturate(suv), od * 0.8 + 0.003) : (p.w > 0.5 ? sharp(suv) : pic.SampleLevel(lin, suv, 0));
     if (s.w > 0.5) {
+        // The captured frame has the HUD drawn in, so the warped scene carries a second copy of it, offset by the
+        // warp: the trail. Where the warped lookup lands on HUD, fill from the nearest non-HUD pixels around it.
+        float hs = hud(suv);
+        if (hs > 0) {
+            float2 t; pic.GetDimensions(t.x, t.y); t = 1 / t;
+            float4 acc = 0; float wsum = 0;
+            [unroll] for (int k = 0; k < 4; k++) {
+                float r = k == 0 ? 3 : (k == 1 ? 8 : (k == 2 ? 16 : 30));
+                [unroll] for (int j = 0; j < 8; j++) {
+                    float g = j * 0.785398 + k * 0.39;
+                    float2 q = saturate(suv + float2(cos(g), sin(g)) * r * t);
+                    float w = saturate((0.4 - mask.SampleLevel(lin, q, 0)) * 4) / (1 + k); // scene only, nearer counts more
+                    acc += pic.SampleLevel(lin, q, 0) * w; wsum += w;
+                }
+            }
+            c = lerp(c, wsum > 0.01 ? acc / wsum : pic.SampleLevel(lin, i.uv, 0), hs);
+        }
         float h = hud(i.uv);
         if (h > 0) c = lerp(c, pic.SampleLevel(lin, i.uv, 0), h); // HUD where it was drawn, unwarped
     }
@@ -269,6 +292,19 @@ float4 ps(V i) : SV_Target {
         bool arm = (q.x < th && q.y >= gap && q.y < gap + len) || (q.y < th && q.x >= gap && q.x < gap + len);
         bool rim = (q.x < th + u && q.y >= gap - u && q.y < gap + len + u) || (q.y < th + u && q.x >= gap - u && q.x < gap + len + u);
         if (arm) c = float4(0, 1, 0, 1); else if (rim) c = float4(0, 0, 0, 1);
+    }
+    if (L.w > 0.5) {
+        // Latency readout: 3 lines of 16 glyphs, 3x5 font pixels each, in a dimmed box.
+        float2 q = (i.pos.xy - L.xy) / L.z;
+        if (q.x >= -2 && q.x < 64 + 1 && q.y >= -2 && q.y < 18) {
+            c.rgb *= 0.3;
+            int cx = (int)floor(q.x / 4), cy = (int)floor(q.y / 6);
+            int px = (int)floor(q.x) - cx * 4, py = (int)floor(q.y) - cy * 6;
+            if (q.x >= 0 && q.y >= 0 && cx < 16 && cy < 3 && px < 3 && py < 5) {
+                uint n = (uint)(cy * 16 + cx);
+                if ((g[n / 4][n % 4] >> (14 - (py * 3 + px))) & 1) c.rgb = cy == 0 ? float3(0.71, 0.61, 0.96) : float3(0.93, 0.92, 0.95);
+            }
+        }
     }
     return float4(c.rgb, 1);
 }
@@ -299,13 +335,16 @@ impl Mouse {
 
 static MOUSE: Mutex<Mouse> = Mutex::new(Mouse { hist: VecDeque::new(), base: (0, 0), cum: (0, 0) });
 
+/// When the newest captured frame arrived (100 ns QPC units), stamped by the capture's FrameArrived event.
+static ARRIVED: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
 /// Mouse counts expected over the next `ms` at the speed of the last 8 ms (0 ms: none). Covers the time from
 /// this warp to the screen; a constant-speed guess, so a stop overshoots by at most that much movement.
 fn predicted(m: &Mouse, now: i64, ms: f32) -> (i64, i64) {
     if ms <= 0.0 {
         return (0, 0);
     }
-    const WINDOW: i64 = 80_000; // 8 ms in 100 ns
+    const WINDOW: i64 = 160_000; // 16 ms in 100 ns: shorter windows follow raw-input timing noise and wobble
     let (a, b) = (m.at(now), m.at(now - WINDOW));
     let k = ms as f64 * 10_000.0 / WINDOW as f64;
     (((a.0 - b.0) as f64 * k).round() as i64, ((a.1 - b.1) as f64 * k).round() as i64)
@@ -433,15 +472,65 @@ fn client_rect(h: HWND) -> (i32, i32, i32, i32) {
     (pt.x, pt.y, rc.right - rc.left, rc.bottom - rc.top)
 }
 
-/// Shader constants: rotation rows, then p and s (see SHADER).
-fn constants(r: [[f32; 3]; 3], p: [f32; 4], s: [f32; 4]) -> [f32; 20] {
-    [
+/// Shader constants (see SHADER's cbuffer): rotation rows, p, s, readout box L, then 48 glyphs.
+const CB_WORDS: usize = 72;
+fn constants(r: [[f32; 3]; 3], p: [f32; 4], s: [f32; 4]) -> [u32; CB_WORDS] {
+    let f = [
         r[0][0], r[0][1], r[0][2], 0.0,
         r[1][0], r[1][1], r[1][2], 0.0,
         r[2][0], r[2][1], r[2][2], 0.0,
         p[0], p[1], p[2], p[3],
         s[0], s[1], s[2], s[3],
-    ]
+    ];
+    let mut out = [0u32; CB_WORDS];
+    for (o, v) in out.iter_mut().zip(f) {
+        *o = v.to_bits();
+    }
+    out
+}
+
+/// 3x5 pixel font, rows top to bottom, bit 14 = top-left. Unknown characters are blank.
+fn glyph(ch: char) -> u32 {
+    let rows: [u32; 5] = match ch {
+        '0' => [7, 5, 5, 5, 7], '1' => [2, 6, 2, 2, 7], '2' => [7, 1, 7, 4, 7], '3' => [7, 1, 7, 1, 7],
+        '4' => [5, 5, 7, 1, 1], '5' => [7, 4, 7, 1, 7], '6' => [7, 4, 7, 5, 7], '7' => [7, 1, 1, 1, 1],
+        '8' => [7, 5, 7, 5, 7], '9' => [7, 5, 7, 1, 7], '.' => [0, 0, 0, 0, 2], '-' => [0, 0, 7, 0, 0],
+        'A' => [2, 5, 7, 5, 5], 'C' => [7, 4, 4, 4, 7], 'D' => [6, 5, 5, 5, 6], 'E' => [7, 4, 6, 4, 7],
+        'G' => [3, 4, 5, 5, 3], 'I' => [7, 2, 2, 2, 7], 'L' => [4, 4, 4, 4, 7], 'M' => [5, 7, 7, 5, 5],
+        'N' => [6, 5, 5, 5, 5], 'P' => [6, 5, 6, 4, 4], 'R' => [6, 5, 6, 5, 5], 'S' => [3, 4, 2, 1, 6],
+        'T' => [7, 2, 2, 2, 2], 'U' => [5, 5, 5, 5, 7], 'V' => [5, 5, 5, 5, 2], 'W' => [5, 5, 7, 7, 5],
+        'Y' => [5, 5, 2, 2, 2],
+        _ => [0; 5],
+    };
+    rows.iter().fold(0, |a, r| (a << 3) | r)
+}
+
+/// Writes the readout box and three 16-character lines into the constants.
+fn put_text(cb: &mut [u32; CB_WORDS], at: [f32; 3], lines: [&str; 3]) {
+    for (i, v) in [at[0], at[1], at[2], 1.0].into_iter().enumerate() {
+        cb[20 + i] = v.to_bits();
+    }
+    for (l, line) in lines.iter().enumerate() {
+        for (c, ch) in line.chars().take(16).enumerate() {
+            cb[24 + l * 16 + c] = glyph(ch);
+        }
+    }
+}
+
+/// When the frame presented now reaches the middle of the screen (100 ns QPC units): the next desktop
+/// composition after now, plus half a refresh of scan-out. An estimate: monitor response not included.
+fn on_screen_at(dcomp: &IDCompositionDevice, now: i64) -> Option<i64> {
+    let st = unsafe { dcomp.GetFrameStatistics() }.ok()?;
+    let r = st.currentCompositionRate;
+    if st.timeFrequency <= 0 || r.Numerator == 0 {
+        return None;
+    }
+    let period = 10_000_000 * r.Denominator as i64 / r.Numerator as i64;
+    let mut next = (st.nextEstimatedFrameTime as i128 * 10_000_000 / st.timeFrequency as i128) as i64;
+    while next < now {
+        next += period;
+    }
+    Some(next + period / 2)
 }
 
 fn texture(dev: &ID3D11Device, w: u32, h: u32, format: DXGI_FORMAT, rt: bool) -> Result<(ID3D11Texture2D, ID3D11ShaderResourceView, Option<ID3D11RenderTargetView>)> {
@@ -549,7 +638,11 @@ fn main() -> Result<()> {
     };
     let dxgi: IDXGIDevice = dev.cast()?;
     unsafe {
-        let _ = dxgi.SetGPUThreadPriority(7); // keep the overlay ahead of the game's GPU work (needs admin, best effort)
+        // Keep the overlay's draw ahead of the game's GPU work; Windows only grants this to administrators.
+        match dxgi.SetGPUThreadPriority(7) {
+            Ok(()) => println!("GPU priority: raised (overlay goes ahead of the game's GPU work)"),
+            Err(_) => println!("GPU priority: NOT raised - run as administrator so the overlay doesn't queue behind CS2"),
+        }
     }
     let rt_dev: IDirect3DDevice = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi)? }.cast()?;
 
@@ -563,6 +656,10 @@ fn main() -> Result<()> {
     let _ = session.SetIsCursorCaptureEnabled(false);
     // Windows 11: by default capture may deliver fewer frames than the game draws; ask for every one.
     let _ = session.SetMinUpdateInterval(windows::Foundation::TimeSpan { Duration: 10_000 });
+    pool.FrameArrived(&windows::Foundation::TypedEventHandler::new(|_, _| {
+        ARRIVED.store(now_100ns(), std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }))?;
     session.StartCapture()?;
 
     // Click-through, never-focused overlay presented through DirectComposition.
@@ -635,7 +732,7 @@ fn main() -> Result<()> {
             Some(&mut smp),
         )?;
         dev.CreateBuffer(
-            &D3D11_BUFFER_DESC { ByteWidth: 80, Usage: D3D11_USAGE_DEFAULT, BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32, ..Default::default() },
+            &D3D11_BUFFER_DESC { ByteWidth: (CB_WORDS * 4) as u32, Usage: D3D11_USAGE_DEFAULT, BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32, ..Default::default() },
             None,
             Some(&mut cb),
         )?;
@@ -655,8 +752,9 @@ fn main() -> Result<()> {
     let mut shown = false;
     let mut on = true;
     let mut rect = (0, 0, 0, 0);
-    let mut keys = [false; 3];
-    let (mut n_cap, mut n_pres, mut age_sum, mut turn_max) = (0u32, 0u32, 0i64, 0f32);
+    let mut keys = [false; 4];
+    let (mut lat_warp, mut lat_game, mut lat_saved, mut stamp_lead) = (None::<f64>, None::<f64>, None::<f64>, None::<f64>);
+    let (mut n_cap, mut n_pres, mut turn_max) = (0u32, 0u32, 0f32);
     let mut stat_at = Instant::now();
 
     loop {
@@ -681,6 +779,10 @@ fn main() -> Result<()> {
         }
         if fg && key_hit(VK_PRIOR, &mut keys[1]) {
             cfg.offset_ms = (cfg.offset_ms + 0.5).min(20.0);
+            cfg.save();
+        }
+        if fg && key_hit(VK_HOME, &mut keys[3]) {
+            cfg.latency = !cfg.latency;
             cfg.save();
         }
         if fg && key_hit(VK_NEXT, &mut keys[2]) {
@@ -714,7 +816,16 @@ fn main() -> Result<()> {
             c.frames += 1;
             unsafe { ctx.CopyResource(&c.pic[c.cur].0, &tex) };
             let prev_t = frame_t;
-            frame_t = f.SystemRelativeTime()?.Duration;
+            // The warp's base stays on the capture stamp: it runs ~5 ms ahead of the frame's arrival ("stamp lead"),
+            // but moving the base to the arrival time made the warp double-count movement the game frame already
+            // had (smear at 360 fps). Arrival only feeds the console diagnostic.
+            let stamp = f.SystemRelativeTime()?.Duration;
+            let arrived = ARRIVED.load(std::sync::atomic::Ordering::Relaxed);
+            frame_t = stamp;
+            if arrived > 0 {
+                let lead = (stamp - arrived) as f64 / 10_000.0;
+                stamp_lead = Some(stamp_lead.map_or(lead, |o| o * 0.95 + lead * 0.05));
+            }
             f.Close()?;
             n_cap += 1;
 
@@ -728,7 +839,11 @@ fn main() -> Result<()> {
                 };
                 let rm = rotation((dx as f32 * cfg.sens * cfg.m_yaw).to_radians(), (dy as f32 * cfg.sens * cfg.m_pitch).to_radians());
                 let (tx, ty) = fov_tans(cfg.w, cfg.h);
-                let cb = constants(rm, [tx, ty, 0.0, 0.0], [0.0; 4]);
+                // HUD evidence only from turns of 2+ px: on smaller ones scene edges barely change either and
+                // would be learned as HUD, then blurred by the trail fill (the smear).
+                let shift_px = (dx as f32 * cfg.sens * cfg.m_yaw).to_radians().tan().abs() / tx * c.size.0 as f32 * 0.5
+                    + (dy as f32 * cfg.sens * cfg.m_pitch).to_radians().tan().abs() / ty * c.size.1 as f32 * 0.5;
+                let cb = constants(rm, [tx, ty, if shift_px >= 2.0 { 1.0 } else { 0.0 }, 0.0], [0.0; 4]);
                 let (new, old) = (c.mask_at ^ 1, c.mask_at);
                 unsafe {
                     ctx.UpdateSubresource(&cbuf, 0, None, cb.as_ptr() as _, 0, 0);
@@ -773,8 +888,9 @@ fn main() -> Result<()> {
 
         // Mouse movement newer than what the captured frame already shows, as a camera turn.
         let now = now_100ns();
-        let (dx, dy) = {
+        let (dx, dy, last_report) = {
             let m = MOUSE.lock().unwrap();
+            let last_report = m.hist.back().map_or(0, |e| e.0);
             let (a, b) = (m.at(now), m.at(frame_t - (cfg.offset_ms * 10_000.0) as i64));
             let (px, py) = predicted(&m, now, cfg.predict_ms);
             // Smoothing follows the mouse position itself, so a new frame (whose base already holds the
@@ -783,7 +899,7 @@ fn main() -> Result<()> {
             let k = cfg.smooth as f64 / 100.0;
             let sm = sm_cum.map_or(target, |s| (s.0 * k + target.0 * (1.0 - k), s.1 * k + target.1 * (1.0 - k)));
             sm_cum = Some(sm);
-            (sm.0 - b.0 as f64, sm.1 - b.1 as f64)
+            (sm.0 - b.0 as f64, sm.1 - b.1 as f64, last_report)
         };
         let yaw = (dx as f32 * cfg.sens * cfg.m_yaw).to_radians();
         let pitch = (dy as f32 * cfg.sens * cfg.m_pitch).to_radians();
@@ -794,7 +910,32 @@ fn main() -> Result<()> {
         let rm = rotation(yaw, pitch);
         let (tx, ty) = fov_tans(cfg.w, cfg.h);
         let b = |v: bool| if v { 1.0 } else { 0.0 };
-        let cb = constants(rm, [tx, ty, b(cfg.inpaint), b(cfg.sharp)], [sw as f32, sh as f32, b(cfg.crosshair), b(cfg.hud_fix)]);
+        let mut cb = constants(rm, [tx, ty, b(cfg.inpaint), b(cfg.sharp)], [sw as f32, sh as f32, b(cfg.crosshair), b(cfg.hud_fix)]);
+
+        // Latency, measured against the same base the warp uses (input up to base is in the game frame):
+        // GAME = base -> on screen, the frame's own input age (what everything except turns costs).
+        // WARP = newest movement on screen -> on screen: the newest report if the warp adds it, else the base.
+        // SAVED = how much newer the warp makes turns; 0 when the game frame is already as new as the mouse.
+        if let Some(shown_at) = on_screen_at(&dcomp, now_100ns()) {
+            let ema = |v: &mut Option<f64>, x: f64| *v = Some(v.map_or(x, |o| o * 0.95 + x * 0.05));
+            let base = frame_t - (cfg.offset_ms * 10_000.0) as i64;
+            ema(&mut lat_game, (shown_at - base) as f64 / 10_000.0);
+            // Only while the mouse is reporting (every 1-2 ms when moving): a stopped mouse's last report is stale.
+            if now - last_report < 40_000 {
+                ema(&mut lat_warp, (shown_at - last_report.max(base)) as f64 / 10_000.0);
+                ema(&mut lat_saved, (last_report - base).max(0) as f64 / 10_000.0);
+            }
+        }
+        if cfg.latency {
+            let ms = |v: Option<f64>| v.map_or("   --".to_string(), |v| format!("{:>5.1}", v.min(999.9)));
+            let saved = lat_saved;
+            let unit = (sh as f32 / 360.0).round().max(2.0);
+            put_text(
+                &mut cb,
+                [unit * 6.0, (sh as f32 * 0.36).round(), unit],
+                [&format!("WARP  {} MS", ms(lat_warp)), &format!("GAME  {} MS", ms(lat_game)), &format!("SAVED {} MS", ms(saved))],
+            );
+        }
         let c = cap.as_ref().unwrap();
         unsafe {
             ctx.UpdateSubresource(&cbuf, 0, None, cb.as_ptr() as _, 0, 0);
@@ -806,20 +947,21 @@ fn main() -> Result<()> {
             swap.Present(cfg.present_interval, DXGI_PRESENT(0)).ok()?;
         }
         n_pres += 1;
-        age_sum += now - frame_t;
 
         if stat_at.elapsed().as_secs_f32() >= 1.0 {
             print!(
-                "\rwarp {}  game frames {:>3}/s  overlay {:>3}/s  frame age {:>5.1} ms  biggest warp {:>4.1}°  input offset {:+.1} ms   ",
+                "\rwarp {}  turn {:>5.1} ms  game {:>5.1} ms  stamp lead {:+5.1} ms  game frames {:>3}/s  overlay {:>3}/s  biggest warp {:>4.1}°  input offset {:+.1} ms   ",
                 if on { "ON " } else { "OFF" },
+                lat_warp.unwrap_or(0.0),
+                lat_game.unwrap_or(0.0),
+                stamp_lead.unwrap_or(0.0),
                 n_cap,
                 n_pres,
-                if n_pres > 0 { age_sum as f32 / n_pres as f32 / 10_000.0 } else { 0.0 },
                 turn_max,
                 cfg.offset_ms
             );
             std::io::stdout().flush().ok();
-            (n_cap, n_pres, age_sum, turn_max) = (0, 0, 0, 0.0);
+            (n_cap, n_pres, turn_max) = (0, 0, 0.0);
             stat_at = Instant::now();
         }
     }
@@ -830,13 +972,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn font_and_text_packing() {
+        assert_eq!(glyph('1'), 0b010_110_010_010_111);
+        assert_eq!(glyph('?'), 0);
+        let mut cb = constants(rotation(0.0, 0.0), [0.0; 4], [0.0; 4]);
+        put_text(&mut cb, [10.0, 20.0, 3.0], ["WARP  4.2 MS", "", "SAVED 99.0 MS"]);
+        assert_eq!(f32::from_bits(cb[23]), 1.0); // readout on
+        assert_eq!(cb[24], glyph('W'));
+        assert_eq!(cb[24 + 32 + 6], glyph('9'));
+        assert_eq!(cb.len() * 4 % 16, 0); // constant buffers are whole 16-byte registers
+    }
+
+    #[test]
+    fn shaders_compile() {
+        // D3DCompile runs on the CPU; a shader error would otherwise only show when the app starts.
+        for (entry, target) in [(s!("vs"), s!("vs_5_0")), (s!("ps"), s!("ps_5_0")), (s!("mask_ps"), s!("ps_5_0"))] {
+            assert!(compile(entry, target).is_ok());
+        }
+    }
+
+    #[test]
     fn prediction_extends_recent_speed_and_is_off_at_zero() {
         let mut m = Mouse { hist: VecDeque::new(), base: (0, 0), cum: (0, 0) };
-        m.push(1_000_000, 10, -4); // 10 counts right, 4 up, 8 ms before "now"
-        m.push(1_080_000, 10, -4);
-        assert_eq!(predicted(&m, 1_080_000, 0.0), (0, 0));
-        // 10 counts in the last 8 ms -> 5 counts in the next 4 ms.
-        assert_eq!(predicted(&m, 1_080_000, 4.0), (5, -2));
+        m.push(1_000_000, 20, -8); // 20 counts right, 8 up, 16 ms before "now"
+        m.push(1_160_000, 20, -8);
+        assert_eq!(predicted(&m, 1_160_000, 0.0), (0, 0));
+        // 20 counts in the last 16 ms -> 5 counts in the next 4 ms.
+        assert_eq!(predicted(&m, 1_160_000, 4.0), (5, -2));
     }
 
     #[test]

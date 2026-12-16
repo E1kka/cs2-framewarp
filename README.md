@@ -13,16 +13,35 @@ by the mouse movement newer than the captured frame, and shown in a click-throug
 3. Turn a bit after starting: the HUD, your crosshair and gun are learned as screen-fixed within a few turns and
    then stay still while the scene warps.
 
-Keys while CS2 is focused: **Insert** warp on/off (off = overlay hidden, plain game), **PageUp/PageDown**
-input offset. Settings live in `cs2-framewarp.ini` next to the exe; running the exe directly works too
+Keys while CS2 is focused: **Insert** warp on/off (off = overlay hidden, plain game), **Home** latency
+readout, **PageUp/PageDown** input offset.
+
+Latency readout (`latency=on`, or Home): **WARP** is newest mouse report to the middle of the screen through the
+warp, **GAME** is the age of the game's own input in the shown frame (what turns cost without the warp, and what
+shots, movement and enemies always cost), **SAVED** the difference. Estimates from Windows' composition clock:
+mouse hardware and monitor response are not included. Settings live in `cs2-framewarp.ini` next to the exe; running the exe directly works too
 (it asks for resolution and sensitivity once, `--setup` to change).
 
 ### Launcher
 
-Presets: **Ultra responsive** (prediction 5 ms, max warp 10°, no smoothing), **Balanced** (raw mouse, the
+Presets: **Ultra responsive** (prediction 3 ms, max warp 10°, no smoothing), **Balanced** (raw mouse, the
 default), **Smooth** (30% mouse smoothing, vblank pacing, max warp 4°). Every setting is adjustable: input offset,
 prediction, mouse smoothing, max warp, HUD fix, sharp filter, inpaint edges, vblank wait, drawn crosshair, and
 m_yaw/m_pitch for non-default CS2 configs. Settings apply on the next START.
+
+## Getting the most out of it
+
+- The warp helps most when CS2 runs below your monitor's refresh rate (e.g. `fps_max 180` on 360 Hz): then it
+  fills whole frames. At fps equal to refresh, CS2's frames are already nearly as new as the mouse and SAVED is small.
+- Run the launcher as administrator so the overlay gets GPU priority instead of queuing behind CS2 (the console
+  says whether it was granted).
+
+## Changes in 0.4
+
+- HUD trail removed: where the warped scene would show the HUD's second copy, it is filled from nearby scene pixels.
+- HUD is only learned from turns of 2+ px (sub-pixel turns made scene edges look like HUD and smeared them).
+- Prediction reads mouse speed over 16 ms (was 8, wobbled); Ultra responsive is now 2 ms offset, 3 ms prediction.
+- Latency readout (Home / `latency=on`) and console latency, stamp lead and GPU priority status.
 
 ## Settings added in 0.3
 
