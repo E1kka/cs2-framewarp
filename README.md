@@ -15,6 +15,15 @@ inpaint edge fill).
 Keys while CS2 is focused: **Insert** warp on/off (off = overlay hidden, plain game), **PageUp/PageDown**
 input offset. Settings live in `cs2-framewarp.ini` next to the exe.
 
+## Settings added in 0.2
+
+- `filter=sharp` (default): the warped picture is looked up with a 5-tap Catmull-Rom filter, so turns stay sharp;
+  `bilinear` is the softer single tap of 0.1.
+- `present_interval=0` (default): each frame is shown at the next desktop composition instead of waiting for vblank
+  first (less delay). `1` = the 0.1 behaviour.
+- `predict_ms=0` (off): extrapolates the mouse a few ms ahead at its recent speed, to cover the time from the warp to
+  the screen. Try 4-8; higher overshoots when you stop.
+
 ## Trade-off
 
 Camera turns show up sooner; everything else (enemies, your movement, shots) arrives about one frame

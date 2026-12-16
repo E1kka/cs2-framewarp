@@ -45,6 +45,12 @@ struct Cfg {
     max_turn_deg: f32,
     inpaint: bool,
     crosshair: bool,
+    /// Catmull-Rom lookup of the captured frame (sharp) instead of one bilinear tap (soft).
+    sharp: bool,
+    /// 0: present for the next desktop composition (lowest latency, default); 1: wait for vblank (before).
+    present_interval: u32,
+    /// Mouse movement extrapolated this far past now (ms) at the recent speed: covers the time to the screen.
+    predict_ms: f32,
 }
 
 fn cfg_path() -> PathBuf {
@@ -77,6 +83,9 @@ impl Cfg {
             max_turn_deg: num("max_turn_deg", 6.0).clamp(0.5, 20.0),
             inpaint: get("edge").is_none_or(|v| v != "stretch"),
             crosshair: get("crosshair").is_none_or(|v| v != "off"),
+            sharp: get("filter").is_none_or(|v| v != "bilinear"),
+            present_interval: num("present_interval", 0.0).clamp(0.0, 1.0) as u32,
+            predict_ms: num("predict_ms", 0.0).clamp(0.0, 16.0),
         };
         if c.w == 0 || c.h == 0 || c.sens <= 0.0 || std::env::args().any(|a| a == "--setup") {
             c.w = 0;
@@ -111,7 +120,13 @@ impl Cfg {
              # inpaint or stretch: how the strip a turn uncovers at the screen edge is filled\n\
              edge={}\n\
              # on: draw a fixed crosshair (hide CS2's own with cl_crosshairalpha 0). off: keep CS2's\n\
-             crosshair={}\n",
+             crosshair={}\n\
+             # sharp (Catmull-Rom, default) or bilinear (softer): how the captured frame is looked up when warped\n\
+             filter={}\n\
+             # 0: show each frame at the next desktop composition (lower latency). 1: wait for vblank (older behaviour)\n\
+             present_interval={}\n\
+             # extrapolate the mouse this many ms ahead at its recent speed (0 = off; try 4-8, too high overshoots)\n\
+             predict_ms={}\n",
             self.w,
             self.h,
             self.sens,
@@ -122,6 +137,9 @@ impl Cfg {
             self.max_turn_deg,
             if self.inpaint { "inpaint" } else { "stretch" },
             if self.crosshair { "on" } else { "off" },
+            if self.sharp { "sharp" } else { "bilinear" },
+            self.present_interval,
+            self.predict_ms
         );
         if let Err(e) = std::fs::write(cfg_path(), text) {
             eprintln!("could not save {}: {e}", cfg_path().display());
@@ -177,6 +195,22 @@ V vs(uint id : SV_VertexID) {
     V o; o.uv = float2((id << 1) & 2, id & 2);
     o.pos = float4(o.uv * float2(2, -2) + float2(-1, 1), 0, 1); return o;
 }
+// Sharp lookup: 5-tap Catmull-Rom (bicubic, corner taps left out), as in Jaxe's frame warp. At a texel's
+// centre (no turn) it returns that texel exactly; never below zero at hard edges.
+float4 sharp(float2 uv) {
+    float2 size; pic.GetDimensions(size.x, size.y);
+    float2 pos = uv * size, c = floor(pos - 0.5) + 0.5, f = pos - c;
+    float2 w0 = f * (-0.5 + f * (1 - 0.5 * f)), w1 = 1 + f * f * (-2.5 + 1.5 * f);
+    float2 w2 = f * (0.5 + f * (2 - 1.5 * f)), w3 = f * f * (-0.5 + 0.5 * f);
+    float2 w12 = w1 + w2, t12 = (c + w2 / w12) / size, t0 = (c - 1) / size, t3 = (c + 2) / size;
+    float4 r = pic.SampleLevel(lin, float2(t12.x, t0.y), 0) * (w12.x * w0.y)
+             + pic.SampleLevel(lin, float2(t0.x, t12.y), 0) * (w0.x * w12.y)
+             + pic.SampleLevel(lin, t12, 0) * (w12.x * w12.y)
+             + pic.SampleLevel(lin, float2(t3.x, t12.y), 0) * (w3.x * w12.y)
+             + pic.SampleLevel(lin, float2(t12.x, t3.y), 0) * (w12.x * w3.y);
+    float ws = w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y;
+    return saturate(r / ws);
+}
 // Jaxe's inpaint edge fill: the uncovered strip from a blur of the picture's nearest edge.
 float4 inpaint(float2 uv, float r) {
     float4 a = 0;
@@ -192,7 +226,7 @@ float4 ps(V i) : SV_Target {
     float2 suv = float2((o.x / o.z / p.x + 1) * 0.5, (1 - o.y / o.z / p.y) * 0.5);
     float2 out_by = max(max(-suv, suv - 1), 0);
     float od = max(out_by.x, out_by.y);
-    float4 c = (p.z > 0.5 && od > 0) ? inpaint(saturate(suv), od * 0.8 + 0.003) : pic.SampleLevel(lin, suv, 0);
+    float4 c = (p.z > 0.5 && od > 0) ? inpaint(saturate(suv), od * 0.8 + 0.003) : (p.w > 0.5 ? sharp(suv) : pic.SampleLevel(lin, suv, 0));
     if (s.z > 0.5) {
         float2 q = abs(i.pos.xy - s.xy * 0.5);
         float u = s.y / 1080, len = 7 * u, gap = 3 * u, th = max(1, round(2 * u)) * 0.5;
@@ -228,6 +262,18 @@ impl Mouse {
 }
 
 static MOUSE: Mutex<Mouse> = Mutex::new(Mouse { hist: VecDeque::new(), base: (0, 0), cum: (0, 0) });
+
+/// Mouse counts expected over the next `ms` at the speed of the last 8 ms (0 ms: none). Covers the time from
+/// this warp to the screen; a constant-speed guess, so a stop overshoots by at most that much movement.
+fn predicted(m: &Mouse, now: i64, ms: f32) -> (i64, i64) {
+    if ms <= 0.0 {
+        return (0, 0);
+    }
+    const WINDOW: i64 = 80_000; // 8 ms in 100 ns
+    let (a, b) = (m.at(now), m.at(now - WINDOW));
+    let k = ms as f64 * 10_000.0 / WINDOW as f64;
+    (((a.0 - b.0) as f64 * k).round() as i64, ((a.1 - b.1) as f64 * k).round() as i64)
+}
 
 /// QPC time in 100 ns units, the clock capture frames are stamped with (SystemRelativeTime).
 fn now_100ns() -> i64 {
@@ -604,7 +650,8 @@ fn main() -> Result<()> {
         let (dx, dy) = {
             let m = MOUSE.lock().unwrap();
             let (a, b) = (m.at(now), m.at(frame_t - (cfg.offset_ms * 10_000.0) as i64));
-            (a.0 - b.0, a.1 - b.1)
+            let (px, py) = predicted(&m, now, cfg.predict_ms);
+            (a.0 - b.0 + px, a.1 - b.1 + py)
         };
         let yaw = (dx as f32 * cfg.sens * cfg.m_yaw).to_radians();
         let pitch = (dy as f32 * cfg.sens * cfg.m_pitch).to_radians();
@@ -621,7 +668,7 @@ fn main() -> Result<()> {
             rm[0][0], rm[0][1], rm[0][2], 0.0,
             rm[1][0], rm[1][1], rm[1][2], 0.0,
             rm[2][0], rm[2][1], rm[2][2], 0.0,
-            tx, ty, b(cfg.inpaint), 0.0,
+            tx, ty, b(cfg.inpaint), b(cfg.sharp),
             sw as f32, sh as f32, b(cfg.crosshair), 0.0,
         ];
         unsafe {
@@ -636,7 +683,7 @@ fn main() -> Result<()> {
             ctx.PSSetSamplers(0, Some(&[Some(sampler.clone())]));
             ctx.PSSetConstantBuffers(0, Some(&[Some(cbuf.clone())]));
             ctx.Draw(3, 0);
-            swap.Present(1, DXGI_PRESENT(0)).ok()?;
+            swap.Present(cfg.present_interval, DXGI_PRESENT(0)).ok()?;
         }
         n_pres += 1;
         age_sum += now - frame_t;
@@ -661,6 +708,16 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prediction_extends_recent_speed_and_is_off_at_zero() {
+        let mut m = Mouse { hist: VecDeque::new(), base: (0, 0), cum: (0, 0) };
+        m.push(1_000_000, 10, -4); // 10 counts right, 4 up, 8 ms before "now"
+        m.push(1_080_000, 10, -4);
+        assert_eq!(predicted(&m, 1_080_000, 0.0), (0, 0));
+        // 10 counts in the last 8 ms -> 5 counts in the next 4 ms.
+        assert_eq!(predicted(&m, 1_080_000, 4.0), (5, -2));
+    }
 
     #[test]
     fn turning_right_shows_what_was_right_of_centre_and_down_what_was_below() {
